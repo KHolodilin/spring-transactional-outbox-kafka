@@ -53,4 +53,40 @@ class OrderApiIT extends AbstractIntegrationTest {
 
         awaitSentInDatabase(eventId);
     }
+
+    @Test
+    void rejectsOrderWhoseOnlyItemIsNull() {
+        ResponseEntity<String> response = postRawJson("{\"customerId\": 42, \"items\": [null]}");
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
+    void rejectsWholeOrderWhenAValidItemIsFollowedByNull() {
+        ResponseEntity<String> response = postRawJson("""
+                {"customerId": 42,
+                 "items": [{"productId": "sku-1", "quantity": 1, "price": 19.99}, null]}
+                """);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
+    void acceptsValidOrderWithNewKey() {
+        ResponseEntity<String> response = postRawJson("""
+                {"customerId": 42,
+                 "items": [{"productId": "sku-1", "quantity": 1, "price": 19.99}]}
+                """);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+    }
+
+    // raw JSON, because List.of rejects null before the request is sent
+    private ResponseEntity<String> postRawJson(String json) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.set(EventConstants.IDEMPOTENCY_KEY_HEADER, UUID.randomUUID().toString());
+
+        return restTemplate.postForEntity("/api/v1/orders", new HttpEntity<>(json, headers), String.class);
+    }
 }
