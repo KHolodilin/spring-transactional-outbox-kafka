@@ -16,9 +16,9 @@ public record CreateOrderRequest(
         @Positive
         Long customerId,
 
-        /** Line items that make up the order; must contain at least one element. */
+        /** Line items that make up the order; must contain at least one element, and none may be null. */
         @NotEmpty
-        List<@Valid OrderItemRequest> items,
+        List<@NotNull @Valid OrderItemRequest> items,
 
         /** Optional trace id propagated to logs, outbox payload, and Kafka headers. */
         String correlationId
