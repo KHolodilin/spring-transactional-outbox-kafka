@@ -20,6 +20,7 @@ import reactor.test.StepVerifier;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -176,16 +177,23 @@ class KafkaNotificationConsumerTest {
         TestRecord p1o5 = record(1, 5L);
         TestRecord p1o6 = record(1, 6L);
 
+        AtomicBoolean firstSubscription = new AtomicBoolean(true);
+        Runnable resubscribed = mock(Runnable.class);
+
+        // retryWhen subscribes to the same Flux again; deliver the records once.
         when(kafkaReceiver.receive())
-                .thenReturn(
-                        Flux.just(
+                .thenReturn(Flux.defer(() -> {
+                    if (firstSubscription.getAndSet(false)) {
+                        return Flux.just(
                                 p0o1.record(),
                                 p1o5.record(),
                                 p0o2.record(),
                                 p1o6.record()
-                        ),
-                        Flux.never()
-                );
+                        );
+                    }
+                    resubscribed.run();
+                    return Flux.never();
+                }));
         when(handler.handleBatch(anyList())).thenAnswer(invocation -> {
             List<?> group = invocation.getArgument(0);
             ReceiverRecord<?, ?> first = (ReceiverRecord<?, ?>) group.get(0);
@@ -197,7 +205,7 @@ class KafkaNotificationConsumerTest {
         consumer.start();
 
         verify(p0o2.offset(), timeout(1000)).acknowledge();
-        verify(kafkaReceiver, timeout(5000).times(2)).receive();
+        verify(resubscribed, timeout(5000)).run();
         verify(p0o2.offset(), times(1)).acknowledge();
         verify(p0o1.offset(), never()).acknowledge();
         verify(p1o5.offset(), never()).acknowledge();
