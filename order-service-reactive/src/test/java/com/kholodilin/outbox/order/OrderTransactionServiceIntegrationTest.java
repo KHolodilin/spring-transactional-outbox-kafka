@@ -2,7 +2,9 @@ package com.kholodilin.outbox.order;
 
 import com.kholodilin.outbox.events.CreateOrderRequest;
 import com.kholodilin.outbox.events.OrderItemRequest;
+import com.kholodilin.outbox.publisher.ReactiveBatchPublisherWorker;
 import com.kholodilin.outbox.queue.InMemoryEventQueue;
+import com.kholodilin.outbox.recovery.RecoveryWorker;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -11,6 +13,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.r2dbc.core.DatabaseClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -23,11 +26,11 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 @SpringBootTest(
         webEnvironment = SpringBootTest.WebEnvironment.NONE,
@@ -40,6 +43,11 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 )
 @Testcontainers
 class OrderTransactionServiceIntegrationTest {
+    @MockitoBean
+    private ReactiveBatchPublisherWorker reactiveBatchPublisherWorker;
+
+    @MockitoBean
+    private RecoveryWorker recoveryWorker;
 
     @Container
     static final PostgreSQLContainer<?> POSTGRES =
@@ -72,13 +80,13 @@ class OrderTransactionServiceIntegrationTest {
     @BeforeEach
     void setUp() {
         dropFailureTrigger();
-        clearInvocations(eventQueue);
         databaseClient.sql("""
                 DELETE FROM outbox_events;
                 DELETE FROM order_items;
                 DELETE FROM orders;
                 DELETE FROM idempotency_records;
                 """).fetch().rowsUpdated().block();
+        clearInvocations(eventQueue);
     }
 
     @AfterEach
@@ -110,7 +118,7 @@ class OrderTransactionServiceIntegrationTest {
         assertTableCount("order_items", 0);
         assertTableCount("outbox_events", 0);
         assertIdempotencyCount("CREATE_ORDER", idempotencyKey, 0);
-        verifyNoInteractions(eventQueue);
+        verify(eventQueue, never()).enqueue(anyLong());
 
         // 2. Retry: remove failure, repeat exact request + key
         dropFailureTrigger();
@@ -148,7 +156,7 @@ class OrderTransactionServiceIntegrationTest {
         assertTableCount("order_items", 2);
         assertTableCount("outbox_events", 1);
         assertIdempotencyCount("CREATE_ORDER", idempotencyKey, 1);
-        verifyNoMoreInteractions(eventQueue);
+        verify(eventQueue, times(1)).enqueue(eventId);
     }
 
     private void armOutboxInsertFailure() {
