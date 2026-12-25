@@ -19,7 +19,8 @@ import reactor.kafka.receiver.ReceiverRecord;
 import reactor.util.retry.Retry;
 
 import java.time.Duration;
-import java.util.HashMap;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -60,17 +61,30 @@ public class KafkaNotificationConsumer {
 
     private Flux<?> consume(KafkaReceiver<String, EventEnvelope> receiver) {
         return receiver.receive()
-                .doOnNext(this::acknowledgeMalformedRecord)
-                .filter(record -> record.value() != null)
                 .bufferTimeout(
                         properties.getKafka().getBatchSize(),
                         properties.getKafka().getBatchWait()
                 )
                 .filter(batch -> !batch.isEmpty())
-                .concatMap(batch -> processBatch(batch).thenReturn(Boolean.TRUE))
+                /*
+                 * One batch at a time. A partition's last record is
+                 * acknowledged only after its group was processed, so a
+                 * malformed record can never move the offset past an
+                 * earlier valid record that has not been saved yet.
+                 */
+                .concatMap(batch -> processBatch(batch)
+                        .doOnNext(record -> {
+                            log.debug(
+                                    "Acknowledging Kafka partition={} offset={}",
+                                    record.partition(),
+                                    record.offset()
+                            );
+                            record.receiverOffset().acknowledge();
+                        })
+                        .then(Mono.just(Boolean.TRUE)))
                 /*
                  * Technical error terminates this receiver only.
-                 * The failing batch was never acknowledged,
+                 * The failing group was never acknowledged,
                  * so Kafka can redeliver it after the receiver retries.
                  */
                 .retryWhen(
@@ -90,76 +104,59 @@ public class KafkaNotificationConsumer {
     }
 
     /**
-     * Poison JSON becomes a null value via {@code ErrorHandlingDeserializer}.
-     * Acknowledge and drop it so the rest of the partitions keep consuming.
+     * Split a batch into one group per Kafka partition.
+     * Different partitions run concurrently; records inside a partition
+     * keep their order. Emits the last record of each group that was
+     * processed successfully, for {@link #consume} to acknowledge.
      */
-    void acknowledgeMalformedRecord(
-            ReceiverRecord<String, EventEnvelope> record
-    ) {
-        if (record.value() != null) {
-            return;
-        }
-
-        log.warn(
-                "Notification Kafka consumer skipped malformed record partition={} offset={}",
-                record.partition(),
-                record.offset()
-        );
-        record.receiverOffset().acknowledge();
-    }
-
-    Mono<Void> processBatch(
+    Flux<ReceiverRecord<String, EventEnvelope>> processBatch(
             List<ReceiverRecord<String, EventEnvelope>> batch
     ) {
-        return notificationStubHandler
-                .handleBatch(batch)
-                .then(
-                        Mono.fromRunnable(
-                                () -> acknowledgeLastOffsets(batch)
-                        )
-                );
+        Map<TopicPartition, List<ReceiverRecord<String, EventEnvelope>>>
+                groups = new LinkedHashMap<>();
+
+        for (ReceiverRecord<String, EventEnvelope> record : batch) {
+            groups.computeIfAbsent(
+                    new TopicPartition(record.topic(), record.partition()),
+                    partition -> new ArrayList<>()
+            ).add(record);
+        }
+
+        return Flux.fromIterable(groups.values())
+                .flatMap(this::processPartition);
     }
 
     /**
-     * Acknowledge only the greatest successfully processed offset
-     * from each Kafka partition.
+     * Poison JSON becomes a null value via {@code ErrorHandlingDeserializer}.
+     * It is logged and left out of the handler call, but the group's last
+     * record is still returned, so the offset moves past it after success.
      */
-    void acknowledgeLastOffsets(
-            List<ReceiverRecord<String, EventEnvelope>> batch
+    private Mono<ReceiverRecord<String, EventEnvelope>> processPartition(
+            List<ReceiverRecord<String, EventEnvelope>> group
     ) {
+        List<ReceiverRecord<String, EventEnvelope>> valid = new ArrayList<>();
 
-        Map<TopicPartition, ReceiverRecord<String, EventEnvelope>>
-                lastRecordByPartition = new HashMap<>();
-
-        for (ReceiverRecord<String, EventEnvelope> record : batch) {
-
-            TopicPartition partition = new TopicPartition(
-                    record.topic(),
-                    record.partition()
-            );
-
-            lastRecordByPartition.merge(
-                    partition,
-                    record,
-                    (current, candidate) ->
-                            candidate.offset() > current.offset()
-                                    ? candidate
-                                    : current
-            );
+        for (ReceiverRecord<String, EventEnvelope> record : group) {
+            if (record.value() == null) {
+                log.warn(
+                        "Notification Kafka consumer skipped malformed record partition={} offset={}",
+                        record.partition(),
+                        record.offset()
+                );
+            } else {
+                valid.add(record);
+            }
         }
 
-        lastRecordByPartition
-                .values()
-                .forEach(record -> {
+        ReceiverRecord<String, EventEnvelope> last = group.get(group.size() - 1);
 
-                    log.debug(
-                            "Acknowledging Kafka partition={} offset={}",
-                            record.partition(),
-                            record.offset()
-                    );
+        if (valid.isEmpty()) {
+            return Mono.just(last);
+        }
 
-                    record.receiverOffset().acknowledge();
-                });
+        return notificationStubHandler
+                .handleBatch(valid)
+                .then(Mono.just(last));
     }
 
     @PreDestroy
