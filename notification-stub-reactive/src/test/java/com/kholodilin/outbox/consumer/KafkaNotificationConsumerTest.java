@@ -4,6 +4,7 @@ import com.kholodilin.outbox.config.NotificationStubProperties;
 import com.kholodilin.outbox.events.EventEnvelope;
 import com.kholodilin.outbox.notification.NotificationStubHandler;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -11,6 +12,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.Sinks;
 import reactor.kafka.receiver.KafkaReceiver;
 import reactor.kafka.receiver.ReceiverOffset;
 import reactor.kafka.receiver.ReceiverRecord;
@@ -18,7 +20,9 @@ import reactor.test.StepVerifier;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.*;
@@ -32,22 +36,30 @@ class KafkaNotificationConsumerTest {
     @Mock
     private NotificationStubHandler handler;
 
+    private NotificationStubProperties properties;
+
     private KafkaNotificationConsumer consumer;
 
     @BeforeEach
     void setUp() {
+        properties = new NotificationStubProperties();
         consumer = new KafkaNotificationConsumer(
                 List.of(kafkaReceiver),
                 handler,
-                new NotificationStubProperties()
+                properties
         );
     }
 
+    @AfterEach
+    void tearDown() {
+        consumer.stop();
+    }
+
     @Test
-    void acknowledgesOnlyHighestOffsetPerPartition() {
+    void processBatchReturnsLastRecordOfEachPartitionWithoutAcknowledging() {
         TestRecord p0o1 = record(0, 1L);
-        TestRecord p0o3 = record(0, 3L);
         TestRecord p0o2 = record(0, 2L);
+        TestRecord p0o3 = record(0, 3L);
 
         TestRecord p1o4 = record(1, 4L);
         TestRecord p1o7 = record(1, 7L);
@@ -55,34 +67,175 @@ class KafkaNotificationConsumerTest {
         List<ReceiverRecord<String, EventEnvelope>> batch =
                 List.of(
                         p0o1.record(),
-                        p0o3.record(),
-                        p0o2.record(),
                         p1o4.record(),
+                        p0o2.record(),
+                        p0o3.record(),
                         p1o7.record()
                 );
 
-        when(handler.handleBatch(batch))
+        when(handler.handleBatch(anyList()))
                 .thenReturn(Mono.empty());
 
         StepVerifier.create(
-                        consumer.processBatch(batch)
+                        consumer.processBatch(batch).collectList()
                 )
+                .assertNext(last -> assertThat(last)
+                        .containsExactlyInAnyOrder(
+                                p0o3.record(),
+                                p1o7.record()
+                        ))
                 .verifyComplete();
 
-        verify(p0o1.offset(), never())
-                .acknowledge();
+        verify(handler).handleBatch(List.of(
+                p0o1.record(),
+                p0o2.record(),
+                p0o3.record()
+        ));
+        verify(handler).handleBatch(List.of(
+                p1o4.record(),
+                p1o7.record()
+        ));
 
-        verify(p0o2.offset(), never())
-                .acknowledge();
+        for (TestRecord testRecord : List.of(p0o1, p0o2, p0o3, p1o4, p1o7)) {
+            verify(testRecord.offset(), never()).acknowledge();
+        }
+    }
 
-        verify(p0o3.offset())
-                .acknowledge();
+    @Test
+    void validThenMalformedWaitsForValidRecordAndSurvivesRetry() {
+        TestRecord valid = record(0, 100L);
+        TestRecord malformed = nullValueRecord(0, 101L);
+        Sinks.Empty<Void> pending = Sinks.empty();
 
-        verify(p1o4.offset(), never())
-                .acknowledge();
+        when(kafkaReceiver.receive())
+                .thenReturn(Flux.just(valid.record(), malformed.record()));
+        when(handler.handleBatch(anyList()))
+                .thenReturn(pending.asMono())
+                .thenReturn(Mono.empty());
 
-        verify(p1o7.offset())
-                .acknowledge();
+        consumer.start();
+
+        verify(handler, timeout(1000)).handleBatch(List.of(valid.record()));
+        verify(malformed.offset(), after(300).never()).acknowledge();
+        verify(valid.offset(), never()).acknowledge();
+
+        pending.tryEmitError(new IllegalStateException("database unavailable"));
+
+        verify(malformed.offset(), after(500).never()).acknowledge();
+
+        verify(handler, timeout(5000).times(2)).handleBatch(List.of(valid.record()));
+        verify(malformed.offset(), timeout(2000)).acknowledge();
+        verify(valid.offset(), never()).acknowledge();
+    }
+
+    @Test
+    void malformedThenValidSendsOnlyValidRecordAndAcknowledgesLast() {
+        TestRecord malformed = nullValueRecord(0, 100L);
+        TestRecord valid = record(0, 101L);
+
+        when(kafkaReceiver.receive())
+                .thenReturn(Flux.just(malformed.record(), valid.record()));
+        when(handler.handleBatch(anyList())).thenReturn(Mono.empty());
+
+        consumer.start();
+
+        verify(valid.offset(), timeout(1000)).acknowledge();
+        verify(handler).handleBatch(List.of(valid.record()));
+        verify(malformed.offset(), never()).acknowledge();
+    }
+
+    @Test
+    void allMalformedSkipsHandlerAcknowledgesLastAndKeepsConsuming() {
+        TestRecord first = nullValueRecord(0, 1L);
+        TestRecord second = nullValueRecord(0, 2L);
+        TestRecord later = record(0, 3L);
+        Sinks.Many<ReceiverRecord<String, EventEnvelope>> records =
+                Sinks.many().unicast().onBackpressureBuffer();
+
+        when(kafkaReceiver.receive()).thenReturn(records.asFlux());
+
+        consumer.start();
+
+        records.tryEmitNext(first.record());
+        records.tryEmitNext(second.record());
+
+        verify(second.offset(), timeout(1000)).acknowledge();
+        verify(first.offset(), never()).acknowledge();
+        verifyNoInteractions(handler);
+
+        when(handler.handleBatch(anyList())).thenReturn(Mono.empty());
+        records.tryEmitNext(later.record());
+
+        verify(later.offset(), timeout(1000)).acknowledge();
+        verify(handler).handleBatch(List.of(later.record()));
+    }
+
+    @Test
+    void failedPartitionGroupIsNotAcknowledged() {
+        TestRecord p0o1 = record(0, 1L);
+        TestRecord p0o2 = record(0, 2L);
+        TestRecord p1o5 = record(1, 5L);
+        TestRecord p1o6 = record(1, 6L);
+
+        AtomicBoolean firstSubscription = new AtomicBoolean(true);
+        Runnable resubscribed = mock(Runnable.class);
+
+        // retryWhen subscribes to the same Flux again; deliver the records once.
+        when(kafkaReceiver.receive())
+                .thenReturn(Flux.defer(() -> {
+                    if (firstSubscription.getAndSet(false)) {
+                        return Flux.just(
+                                p0o1.record(),
+                                p1o5.record(),
+                                p0o2.record(),
+                                p1o6.record()
+                        );
+                    }
+                    resubscribed.run();
+                    return Flux.never();
+                }));
+        when(handler.handleBatch(anyList())).thenAnswer(invocation -> {
+            List<?> group = invocation.getArgument(0);
+            ReceiverRecord<?, ?> first = (ReceiverRecord<?, ?>) group.get(0);
+            return first.partition() == 0
+                    ? Mono.empty()
+                    : Mono.error(new IllegalStateException("database unavailable"));
+        });
+
+        consumer.start();
+
+        verify(p0o2.offset(), timeout(1000)).acknowledge();
+        verify(resubscribed, timeout(5000)).run();
+        verify(p0o2.offset(), times(1)).acknowledge();
+        verify(p0o1.offset(), never()).acknowledge();
+        verify(p1o5.offset(), never()).acknowledge();
+        verify(p1o6.offset(), never()).acknowledge();
+    }
+
+    @Test
+    void nextBatchWaitsForCurrentBatch() {
+        properties.getKafka().setBatchSize(1);
+        TestRecord first = record(0, 1L);
+        TestRecord second = record(1, 2L);
+        Sinks.Empty<Void> pending = Sinks.empty();
+
+        when(kafkaReceiver.receive())
+                .thenReturn(Flux.just(first.record(), second.record()));
+        when(handler.handleBatch(anyList()))
+                .thenReturn(pending.asMono())
+                .thenReturn(Mono.empty());
+
+        consumer.start();
+
+        verify(handler, timeout(1000)).handleBatch(List.of(first.record()));
+        verify(handler, after(300).times(1)).handleBatch(anyList());
+        verify(first.offset(), never()).acknowledge();
+
+        pending.tryEmitEmpty();
+
+        verify(first.offset(), timeout(1000)).acknowledge();
+        verify(handler, timeout(1000)).handleBatch(List.of(second.record()));
+        verify(second.offset(), timeout(1000)).acknowledge();
     }
 
     @Test
@@ -95,8 +248,6 @@ class KafkaNotificationConsumerTest {
         consumer.start();
 
         verify(kafkaReceiver, times(1)).receive();
-
-        consumer.stop();
     }
 
     @Test
@@ -109,8 +260,6 @@ class KafkaNotificationConsumerTest {
         when(kafkaReceiver.receive()).thenThrow(new IllegalStateException("broker unavailable"));
 
         consumer.start();
-
-        consumer.stop();
     }
 
     @Test
@@ -123,12 +272,10 @@ class KafkaNotificationConsumerTest {
 
         consumer.start();
 
-        verify(poison.offset(), timeout(1000)).acknowledge();
-        verify(handler, timeout(1000)).handleBatch(argThat(batch ->
-                batch.size() == 1 && batch.get(0).offset() == 2L));
         verify(valid.offset(), timeout(1000)).acknowledge();
-
-        consumer.stop();
+        verify(handler).handleBatch(argThat(batch ->
+                batch.size() == 1 && batch.get(0).offset() == 2L));
+        verify(poison.offset(), never()).acknowledge();
     }
 
     @Test
@@ -144,26 +291,6 @@ class KafkaNotificationConsumerTest {
 
         verify(handler, timeout(5000).times(2)).handleBatch(anyList());
         verify(valid.offset(), timeout(2000)).acknowledge();
-
-        consumer.stop();
-    }
-
-    @Test
-    void acknowledgesMalformedNullValue() {
-        TestRecord poison = nullValueRecord(8, 0L);
-
-        consumer.acknowledgeMalformedRecord(poison.record());
-
-        verify(poison.offset()).acknowledge();
-    }
-
-    @Test
-    void doesNotAcknowledgeValidRecordInMalformedHook() {
-        TestRecord valid = record(0, 1L);
-
-        consumer.acknowledgeMalformedRecord(valid.record());
-
-        verify(valid.offset(), never()).acknowledge();
     }
 
     @Test
