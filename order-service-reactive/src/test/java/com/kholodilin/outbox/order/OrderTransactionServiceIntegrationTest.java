@@ -137,6 +137,7 @@ class OrderTransactionServiceIntegrationTest {
         assertTableCount("orders", 1);
         assertTableCount("order_items", 2);
         assertTableCount("outbox_events", 1);
+        assertOrderLinks(orderId, eventId);
         assertIdempotencyCount("CREATE_ORDER", idempotencyKey, 1);
         verify(eventQueue, times(1)).enqueue(eventId);
 
@@ -155,6 +156,7 @@ class OrderTransactionServiceIntegrationTest {
         assertTableCount("orders", 1);
         assertTableCount("order_items", 2);
         assertTableCount("outbox_events", 1);
+        assertOrderLinks(orderId, eventId);
         assertIdempotencyCount("CREATE_ORDER", idempotencyKey, 1);
         verify(eventQueue, times(1)).enqueue(eventId);
     }
@@ -187,6 +189,26 @@ class OrderTransactionServiceIntegrationTest {
                 .one()
                 .block();
         assertThat(count).isEqualTo(expected);
+    }
+
+    private void assertOrderLinks(long orderId, long eventId) {
+        Long linkedItems = databaseClient.sql(
+                        "SELECT COUNT(*) FROM order_items WHERE order_id = :orderId")
+                .bind("orderId", orderId)
+                .map((row, meta) -> row.get(0, Long.class))
+                .one()
+                .block();
+        assertThat(linkedItems).isEqualTo(2);
+
+        Long linkedOutboxEvents = databaseClient.sql(
+                        "SELECT COUNT(*) FROM outbox_events WHERE id = :eventId AND order_id = :orderId AND customer_id = :customerId")
+                .bind("eventId", eventId)
+                .bind("orderId", orderId)
+                .bind("customerId", 1001L)
+                .map((row, meta) -> row.get(0, Long.class))
+                .one()
+                .block();
+        assertThat(linkedOutboxEvents).isEqualTo(1);
     }
 
     private void assertIdempotencyCount(String operation, String key, long expected) {
