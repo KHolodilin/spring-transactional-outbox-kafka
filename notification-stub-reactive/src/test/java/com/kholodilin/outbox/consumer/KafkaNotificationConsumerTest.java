@@ -20,6 +20,8 @@ import reactor.test.StepVerifier;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -171,12 +173,18 @@ class KafkaNotificationConsumerTest {
     }
 
     @Test
-    void failedPartitionGroupIsNotAcknowledged() {
+    void failedPartitionGroupIsNotAcknowledged() throws InterruptedException {
         TestRecord p0o1 = record(0, 1L);
         TestRecord p0o2 = record(0, 2L);
         TestRecord p1o5 = record(1, 5L);
         TestRecord p1o6 = record(1, 6L);
+        TestRecord p2o8 = record(2, 8L);
+        TestRecord p2o9 = record(2, 9L);
 
+        List<Sinks.Empty<Void>> results =
+                List.of(Sinks.empty(), Sinks.empty(), Sinks.empty());
+        CountDownLatch acknowledging = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
         AtomicBoolean firstSubscription = new AtomicBoolean(true);
         Runnable resubscribed = mock(Runnable.class);
 
@@ -187,8 +195,10 @@ class KafkaNotificationConsumerTest {
                         return Flux.just(
                                 p0o1.record(),
                                 p1o5.record(),
+                                p2o8.record(),
                                 p0o2.record(),
-                                p1o6.record()
+                                p1o6.record(),
+                                p2o9.record()
                         );
                     }
                     resubscribed.run();
@@ -197,19 +207,34 @@ class KafkaNotificationConsumerTest {
         when(handler.handleBatch(anyList())).thenAnswer(invocation -> {
             List<?> group = invocation.getArgument(0);
             ReceiverRecord<?, ?> first = (ReceiverRecord<?, ?>) group.get(0);
-            return first.partition() == 0
-                    ? Mono.empty()
-                    : Mono.error(new IllegalStateException("database unavailable"));
+            return results.get(first.partition()).asMono();
         });
+        doAnswer(invocation -> {
+            acknowledging.countDown();
+            release.await(5, TimeUnit.SECONDS);
+            return null;
+        }).when(p0o2.offset()).acknowledge();
 
         consumer.start();
+        verify(handler, timeout(1000).times(3)).handleBatch(anyList());
 
-        verify(p0o2.offset(), timeout(1000)).acknowledge();
+        // While partition 0 is being acknowledged, partition 1 succeeds and partition 2 fails.
+        Thread partition0 = new Thread(() -> results.get(0).tryEmitEmpty());
+        partition0.start();
+        assertThat(acknowledging.await(5, TimeUnit.SECONDS)).isTrue();
+        results.get(1).tryEmitEmpty();
+        results.get(2).tryEmitError(new IllegalStateException("database unavailable"));
+        verify(p1o6.offset(), never()).acknowledge();
+        release.countDown();
+        partition0.join(5000);
+
+        verify(p1o6.offset(), timeout(1000)).acknowledge();
         verify(resubscribed, timeout(5000)).run();
         verify(p0o2.offset(), times(1)).acknowledge();
-        verify(p0o1.offset(), never()).acknowledge();
-        verify(p1o5.offset(), never()).acknowledge();
-        verify(p1o6.offset(), never()).acknowledge();
+        verify(p1o6.offset(), times(1)).acknowledge();
+        for (TestRecord testRecord : List.of(p0o1, p1o5, p2o8, p2o9)) {
+            verify(testRecord.offset(), never()).acknowledge();
+        }
     }
 
     @Test
