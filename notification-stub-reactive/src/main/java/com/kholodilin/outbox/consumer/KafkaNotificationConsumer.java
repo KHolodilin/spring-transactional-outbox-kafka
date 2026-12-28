@@ -16,6 +16,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.kafka.receiver.KafkaReceiver;
 import reactor.kafka.receiver.ReceiverRecord;
+import reactor.util.concurrent.Queues;
 import reactor.util.retry.Retry;
 
 import java.time.Duration;
@@ -108,6 +109,7 @@ public class KafkaNotificationConsumer {
      * Different partitions run concurrently; records inside a partition
      * keep their order. Emits the last record of each group that was
      * processed successfully, for {@link #consume} to acknowledge.
+     * An error is passed on only after all groups have ended.
      */
     Flux<ReceiverRecord<String, EventEnvelope>> processBatch(
             List<ReceiverRecord<String, EventEnvelope>> batch
@@ -122,8 +124,14 @@ public class KafkaNotificationConsumer {
             ).add(record);
         }
 
+        // Plain flatMap could drop the result of a finished group when another
+        // group fails. Here the error waits until every group has ended.
         return Flux.fromIterable(groups.values())
-                .flatMap(this::processPartition);
+                .flatMapDelayError(
+                        this::processPartition,
+                        Queues.SMALL_BUFFER_SIZE,
+                        Queues.XS_BUFFER_SIZE
+                );
     }
 
     /**
