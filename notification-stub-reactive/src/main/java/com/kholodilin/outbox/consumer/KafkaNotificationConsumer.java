@@ -64,7 +64,8 @@ public class KafkaNotificationConsumer {
         return receiver.receive()
                 .bufferTimeout(
                         properties.getKafka().getBatchSize(),
-                        properties.getKafka().getBatchWait()
+                        properties.getKafka().getBatchWait(),
+                        true // a batch that is ready while another one runs waits, instead of failing
                 )
                 .filter(batch -> !batch.isEmpty())
                 /*
