@@ -8,6 +8,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import reactor.core.publisher.Flux;
@@ -17,12 +18,15 @@ import reactor.kafka.receiver.KafkaReceiver;
 import reactor.kafka.receiver.ReceiverOffset;
 import reactor.kafka.receiver.ReceiverRecord;
 import reactor.test.StepVerifier;
+import reactor.test.scheduler.VirtualTimeScheduler;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -261,6 +265,53 @@ class KafkaNotificationConsumerTest {
         verify(first.offset(), timeout(1000)).acknowledge();
         verify(handler, timeout(1000)).handleBatch(List.of(second.record()));
         verify(second.offset(), timeout(1000)).acknowledge();
+    }
+
+    @Test
+    void batchThatTimesOutDuringASlowBatchWaitsWithoutRetry() {
+        VirtualTimeScheduler time = VirtualTimeScheduler.getOrSet();
+        try {
+            Duration batchWait = properties.getKafka().getBatchWait();
+            TestRecord first = record(0, 1L);
+            TestRecord second = record(0, 2L);
+            Sinks.Many<ReceiverRecord<String, EventEnvelope>> records =
+                    Sinks.many().unicast().onBackpressureBuffer();
+            Sinks.Empty<Void> pending = Sinks.empty();
+            AtomicInteger subscriptions = new AtomicInteger();
+
+            when(kafkaReceiver.receive()).thenReturn(
+                    records.asFlux().doOnSubscribe(ignored -> subscriptions.incrementAndGet()));
+            when(handler.handleBatch(anyList()))
+                    .thenReturn(pending.asMono())
+                    .thenReturn(Mono.empty());
+
+            consumer.start();
+            records.tryEmitNext(first.record()).orThrow();
+            time.advanceTimeBy(batchWait);
+            verify(handler).handleBatch(List.of(first.record()));
+
+            records.tryEmitNext(second.record()).orThrow();
+            // Far past the second timer and the first retry delay.
+            time.advanceTimeBy(batchWait.plusSeconds(60));
+
+            assertThat(subscriptions).hasValue(1);
+            verify(handler, times(1)).handleBatch(anyList());
+            verify(first.offset(), never()).acknowledge();
+            verify(second.offset(), never()).acknowledge();
+
+            pending.tryEmitEmpty().orThrow();
+            time.advanceTimeBy(batchWait);
+
+            InOrder order = inOrder(handler, first.offset(), second.offset());
+            order.verify(first.offset()).acknowledge();
+            order.verify(handler).handleBatch(List.of(second.record()));
+            order.verify(second.offset()).acknowledge();
+            verify(handler, times(2)).handleBatch(anyList());
+            assertThat(subscriptions).hasValue(1);
+        } finally {
+            consumer.stop();
+            VirtualTimeScheduler.reset();
+        }
     }
 
     @Test
