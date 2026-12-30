@@ -1,0 +1,42 @@
+name: PIT - 2. Create issues
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run ID from PIT - 1. Run mutation tests (use ID/attempt for a re-run)
+        required: true
+        type: string
+      findings:
+        description: Reviewed IDs only, e.g. PIT-01, PIT-03
+        required: true
+        type: string
+
+permissions: {}
+
+# Serialize duplicate checking and creation across all reports and attempts.
+concurrency:
+  group: create-pit-issues
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'KHolodilin/spring-transactional-outbox-kafka' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Verify saved report and publish reviewed findings
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PIT_RUN_ID: ${{ inputs.run_id }}
+          PIT_FINDINGS: ${{ inputs.findings }}
+        run: python3 -B .github/scripts/pit_issues.py
