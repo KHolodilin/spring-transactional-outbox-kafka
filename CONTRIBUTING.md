@@ -110,6 +110,8 @@ Every push to `main` and every pull request runs [GitHub Actions CI](.github/wor
 
 PRs receive a Codecov comment with patch coverage. The README badge reflects the latest `main` upload. Project coverage target is **80%** (see `codecov.yml`).
 
+Mutation testing is optional and is documented in the [README](README.md#mutation-testing-optional). PIT is independent of pull request checks, JaCoCo, Codecov, and releases.
+
 ### Repository maintainer setup (one-time)
 
 1. Sign in at [codecov.io](https://about.codecov.io/) with GitHub and add this repository.
